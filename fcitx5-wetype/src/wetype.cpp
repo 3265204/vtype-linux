@@ -56,6 +56,7 @@
 #include "common_phrases.h"
 #include "harness_log.h"
 #include "punctuation.h"
+#include "auto_spacing.h"
 #include "config.h"
 #include "pinyin_preedit.h"
 #include "voice_input.h"
@@ -523,6 +524,38 @@ struct ModeState : InputContextProperty {
     bool english=false, shiftSolo=false;
     KeySym shiftDown=FcitxKey_None;
 };
+struct SpacingState : InputContextProperty {
+    bool fresh = false;
+    bool receivedSurroundingText = false;
+    uint32_t lastTypedCharacter = 0;
+    uint64_t lastTypedTime = 0;
+    bool expectsCaretUpdate = false;
+
+    void clearTyping() {
+        lastTypedCharacter = 0;
+        expectsCaretUpdate = false;
+    }
+
+    void recordTyping(uint32_t character) {
+        lastTypedCharacter = character;
+        lastTypedTime = now(CLOCK_MONOTONIC);
+        expectsCaretUpdate = true;
+    }
+
+    uint32_t recentTypedCharacter() const {
+        constexpr uint64_t typingTimeout = 5000000;
+        return now(CLOCK_MONOTONIC) - lastTypedTime <= typingTimeout ? lastTypedCharacter : 0;
+    }
+
+    void caretMoved() {
+        constexpr uint64_t expectedUpdateTimeout = 250000;
+        if (expectsCaretUpdate && now(CLOCK_MONOTONIC) - lastTypedTime <= expectedUpdateTimeout) {
+            expectsCaretUpdate = false;
+        } else {
+            clearTyping();
+        }
+    }
+};
 
 // ---------------------------------------------------------------- 主引擎类
 class WeTypeEngine final : public InputMethodEngineV2 {
@@ -538,6 +571,8 @@ public:
         }
         if (!instance_->inputContextManager().registerProperty("wetype-mode-state", &modeFactory_))
             throw std::runtime_error("cannot register WeType mode state");
+        if (!instance_->inputContextManager().registerProperty("wetype-spacing-state", &spacingFactory_))
+            throw std::runtime_error("cannot register WeType spacing state");
         // 语音输入的按住/松开先于其他处理；中英文模式下都可用。
         voice_.setOnLine([this](const std::string &line) { onVoiceLine(line); });
         voice_.setOnExit([this] { onVoiceExit(); });
@@ -573,6 +608,14 @@ public:
                 auto *ic = static_cast<InputContextEvent &>(event).inputContext();
                 if (!ic) return;
                 const auto &surrounding = ic->surroundingText();
+                // Qt 在发送上下文后可能撤下 SurroundingText 能力位。
+                auto *spacing = ic->propertyFor(&spacingFactory_);
+                spacing->fresh = surrounding.isValid() &&
+                    ic->capabilityFlags().test(CapabilityFlag::SurroundingText);
+                if (spacing->fresh) {
+                    spacing->receivedSurroundingText = true;
+                    spacing->clearTyping();
+                }
                 auto *state = ic->propertyFor(&punctuationFactory_);
                 state->language = wetype::TextLanguage::Unknown;
                 state->lastDigit = false;
@@ -582,6 +625,27 @@ public:
                     state->language = wetype::endingLanguage(std::string_view(text.data(), bytes));
                     state->lastDigit = bytes && text[bytes-1]>='0' && text[bytes-1]<='9';
                 }
+            });
+        spacingCommitConnection_ = instance_->connect<Instance::CommitFilter>(
+            [this](InputContext *ic, std::string &) {
+                invalidateSpacing(ic);
+            });
+        spacingKeyWatcher_ = instance_->watchEvent(EventType::InputContextKeyEvent,
+            EventWatcherPhase::PostInputMethod, [this](Event &event) {
+                const auto &key = static_cast<const KeyEvent &>(event);
+                if (key.accepted() || key.isRelease() || key.rawKey().isModifier()) return;
+                auto *ic = key.inputContext();
+                invalidateSpacing(ic);
+                const auto *entry = instance_->inputMethodEntry(ic);
+                if (entry && entry->uniqueName() == "wetype-im" &&
+                    ic->propertyFor(&modeFactory_)->english && plainEnglishLetter(key)) {
+                    recordSpacingTyping(ic, static_cast<uint32_t>(key.rawKey().sym()));
+                }
+            });
+        spacingCaretWatcher_ = instance_->watchEvent(EventType::InputContextCursorRectChanged,
+            EventWatcherPhase::Default, [this](Event &event) {
+                auto *ic = static_cast<InputContextEvent &>(event).inputContext();
+                ic->propertyFor(&spacingFactory_)->caretMoved();
             });
         const char *xdg = getenv("XDG_DATA_HOME");
         const char *home = getenv("HOME");
@@ -667,6 +731,7 @@ public:
     void reset(const InputMethodEntry &entry, InputContextEvent &event) override {
         auto *ic = event.inputContext();
         if (!ic) return;
+        invalidateSpacing(ic);
         auto *mode=ic->propertyFor(&modeFactory_);
         mode->shiftDown=FcitxKey_None;mode->shiftSolo=false;
         bool had = !buf_.empty() || !cands_.empty() || !digitHits_.empty();
@@ -679,6 +744,7 @@ public:
     void deactivate(const InputMethodEntry &entry, InputContextEvent &event) override {
         auto *ic = event.inputContext();
         if (!ic) return;
+        invalidateSpacing(ic);
         // 失焦或切换输入法时放弃本次语音，不把结果上屏到别处。
         if (voiceState_ != VoiceState::Idle && voiceIc_.get() == ic) cancelVoice();
         else if (voiceState_ == VoiceState::Idle) voiceHeld_ = false;   // 结果已上屏但键还按着时失焦
@@ -937,15 +1003,91 @@ private:
             return wetype::TextLanguage::Latin;
         }
         // 中文模式默认中文标点；仅数字紧邻的小数点保留 ASCII。
-        // 中英切换由 Fcitx 负责，英文模式不会进入此引擎。
+        // 英文模式的普通按键在进入标点处理前已放行。
         return wetype::TextLanguage::Cjk;
+    }
+
+    void invalidateSpacing(InputContext *ic) {
+        auto *state = ic->propertyFor(&spacingFactory_);
+        state->fresh = false;
+        state->clearTyping();
+    }
+
+    static bool plainEnglishLetter(const KeyEvent &event) {
+        const auto key = event.rawKey();
+        return !event.isRelease() && wetype::isAsciiLetter(key.sym()) &&
+            !key.states().testAny(KeyStates{
+                KeyState::Ctrl, KeyState::Alt, KeyState::Super, KeyState::Super2,
+                KeyState::Meta, KeyState::Hyper, KeyState::Hyper2, KeyState::Mod5, KeyState::Repeat});
+    }
+
+    bool autoSpacingAllowed(InputContext *ic) const {
+        return *config_.autoSpaceChineseEnglish && ic->hasFocus() &&
+            !ic->capabilityFlags().testAny(CapabilityFlags{
+                CapabilityFlag::Password, CapabilityFlag::Sensitive, CapabilityFlag::Email,
+                CapabilityFlag::Url, CapabilityFlag::Digit, CapabilityFlag::Number,
+                CapabilityFlag::Dialable, CapabilityFlag::Terminal});
+    }
+
+    bool canTrackSpacingTyping(InputContext *ic, const SpacingState &state) const {
+        // Chromium 的 GTK 输入法桥走 D-Bus，但不发送光标上下文。
+        return std::string_view(ic->frontend()) == "dbus" && !state.receivedSurroundingText &&
+            !ic->capabilityFlags().test(CapabilityFlag::SurroundingText);
+    }
+
+    void recordSpacingTyping(InputContext *ic, uint32_t character) {
+        if (!autoSpacingAllowed(ic)) return;
+        auto *state = ic->propertyFor(&spacingFactory_);
+        if (canTrackSpacingTyping(ic, *state)) state->recordTyping(character);
+    }
+
+    bool commitWithAutoSpacing(InputContext *ic, const std::string &text) {
+        if (text.empty() || !autoSpacingAllowed(ic)) return false;
+        const auto capabilities = ic->capabilityFlags();
+        const auto &state = *ic->propertyFor(&spacingFactory_);
+        wetype::BoundarySpaces spaces;
+        if (state.fresh) {
+            const auto &surrounding = ic->surroundingText();
+            if (!surrounding.isValid() || surrounding.anchor() != surrounding.cursor()) return false;
+            const std::string_view context = surrounding.text();
+            const auto cursor = surrounding.cursor();
+            const size_t offset = cursor ? utf8::ncharByteLength(context.begin(), cursor) : 0;
+            spaces = wetype::chineseEnglishSpaces(context.substr(0, offset), text, context.substr(offset));
+        } else if (canTrackSpacingTyping(ic, state)) {
+            spaces.before = wetype::needsChineseEnglishSpace(state.recentTypedCharacter(), utf8::getChar(text));
+        }
+
+        // 后置空格要求客户端能把光标放在空格前，继续打字时才会留在同一个单词内。
+#ifdef WETYPE_HAS_COMMIT_WITH_CURSOR
+        spaces.after &= capabilities.test(CapabilityFlag::CommitStringWithCursor);
+#else
+        spaces.after = false;
+#endif
+        if (!spaces.before && !spaces.after) return false;
+
+        std::string formatted = spaces.before ? " " + text : text;
+#ifdef WETYPE_HAS_COMMIT_WITH_CURSOR
+        if (spaces.after) {
+            const auto position = utf8::length(formatted);
+            formatted.push_back(' ');
+            ic->commitStringWithCursor(formatted, position);
+            return true;
+        }
+#endif
+        ic->commitString(formatted);
+        return true;
+    }
+
+    void commitComposedText(InputContext *ic, const std::string &text) {
+        if (!commitWithAutoSpacing(ic, text)) ic->commitString(text);
+        if (!text.empty()) recordSpacingTyping(ic, utf8::getLastChar(text));
     }
 
     void commitText(InputContext *ic, const std::string &text) {
         WLOG("commit len=%zu revision=%llu\n", text.size(),
              static_cast<unsigned long long>(revision_));
         rememberLanguage(ic, text);
-        ic->commitString(text);
+        commitComposedText(ic, text);
         ++revision_;
         buf_.clear();
         cursor_ = 0;
@@ -978,7 +1120,7 @@ private:
         // it and keep composing the rest. The engine answers S with the
         // candidates for the remaining pinyin.
         rememberLanguage(ic, cands_[index]);
-        ic->commitString(cands_[index]);
+        commitComposedText(ic, cands_[index]);
         ++revision_;
         buf_.erase(0, cover);
         cursor_ = std::max(0, cursor_ - cover);
@@ -1259,8 +1401,12 @@ private:
     Instance *instance_;
     SimpleInputContextPropertyFactory<PunctuationState> punctuationFactory_;
     SimpleInputContextPropertyFactory<ModeState> modeFactory_;
+    SimpleInputContextPropertyFactory<SpacingState> spacingFactory_;
     std::unique_ptr<HandlerTableEntry<EventHandler>> modeWatcher_;
     std::unique_ptr<HandlerTableEntry<EventHandler>> surroundingWatcher_;
+    std::unique_ptr<HandlerTableEntry<EventHandler>> spacingKeyWatcher_;
+    std::unique_ptr<HandlerTableEntry<EventHandler>> spacingCaretWatcher_;
+    ScopedConnection spacingCommitConnection_;
     wetype::Glossary glossary_;
     wetype::CommonPhrases commonPhrases_;
     std::string syncDir_, syncToken_;
@@ -1717,7 +1863,16 @@ private:
 
 void WeTypeEngine::processKey(KeyEvent &event) {
     auto ic = event.inputContext();
-    if (ic->propertyFor(&modeFactory_)->english) return;
+    if (ic->propertyFor(&modeFactory_)->english) {
+        const auto symbol = event.rawKey().sym();
+        if (*config_.autoSpaceChineseEnglish && plainEnglishLetter(event) &&
+            commitWithAutoSpacing(ic, std::string(1, static_cast<char>(symbol)))) {
+            // 合并提交空格和字母，避免不同前端重排上屏和按键事件。
+            event.filterAndAccept();
+            recordSpacingTyping(ic, static_cast<uint32_t>(symbol));
+        }
+        return;
+    }
     if(ic->capabilityFlags().test(CapabilityFlag::Password)) {
         if(!buf_.empty())clearAll(ic);
         return;

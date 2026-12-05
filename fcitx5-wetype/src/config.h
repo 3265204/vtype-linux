@@ -30,6 +30,8 @@ FCITX_CONFIGURATION(WeTypeConfig,
         this, "ShowPinyinInInput", "在输入框中显示拼音", false};
     Option<bool> alwaysEnglishPunctuation{
         this, "AlwaysEnglishPunctuation", "始终使用英文标点", false};
+    Option<bool> autoSpaceChineseEnglish{
+        this, "AutoSpaceChineseEnglish", "中文和英文间加空格", false};
     Option<bool> arrowKeysMoveCursor{
         this, "ArrowKeysMoveCursor", "方向键左右移动拼音光标", true};
     Option<bool> readlineKeyBindings{
